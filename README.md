@@ -36,20 +36,20 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# 创建 XDG 目录、管理密码和第一个角色
+# 创建 XDG 目录、管理密码和你自己的人类邮箱（默认 $USER@local，不能绑给 agent）
 tlx setup
+tlx role add lead@local --password-stdin
 tlx role add worker@local --password-stdin
 
 # 在 lead agent 所在的 harness 会话里
 tlx login lead@local
-# 记下配对码，在终端运行 tlx approve <配对码> --password-stdin
+# 记下配对码，在终端运行 tlx approve <配对码> --password-stdin（或在 tlx ui 里一键批准）
 
 tlx send \
   --to worker@local --subject "flaky test" --body "Can you look?" --intent question
 
-# 在 worker agent 所在的 harness 会话里
-tlx login worker@local
-# approve 之后 hook 才生效，就能用 inbox 和 read
+# 启动本机中控台与角色邮箱（总控台 + Outlook/Gmail 风格角色邮箱）
+tlx ui
 ```
 
 接入 harness：

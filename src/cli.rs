@@ -74,6 +74,10 @@ enum Commands {
     Index(IndexCmd),
     /// Run the local daemon.
     Maild(MaildArgs),
+    /// Open the local web control center and role mailbox UI.
+    Ui(UiArgs),
+    /// Wipe all local Telex XDG directories and stop maild. Requires the admin password.
+    Reset(ResetArgs),
 }
 
 #[derive(Args)]
@@ -119,6 +123,9 @@ struct RoleAddArgs {
     address: String,
     #[arg(long)]
     display: Option<String>,
+    /// Create a human mailbox that cannot be bound to an agent session.
+    #[arg(long)]
+    human: bool,
     #[arg(long)]
     password_stdin: bool,
 }
@@ -400,6 +407,27 @@ struct MaildArgs {
     idle_timeout: u64,
 }
 
+#[derive(Args)]
+struct UiArgs {
+    /// Port to bind on 127.0.0.1. Use 0 for a random free port.
+    #[arg(long, default_value_t = 7820)]
+    port: u16,
+    /// Do not automatically open the browser.
+    #[arg(long)]
+    no_open: bool,
+}
+
+#[derive(Args)]
+struct ResetArgs {
+    /// Confirm wiping all Telex XDG data directories without an interactive prompt.
+    #[arg(long)]
+    yes: bool,
+    #[arg(long)]
+    password_stdin: bool,
+    #[arg(long)]
+    json: bool,
+}
+
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let home = Paths::from_env()?;
@@ -444,6 +472,8 @@ pub fn run() -> Result<()> {
         Commands::Doctor(args) => doctor(&home, args),
         Commands::Index(cmd) => index(&home, cmd),
         Commands::Maild(args) => crate::maild::run(home, args.idle_timeout),
+        Commands::Ui(args) => crate::ui::run(home, args.port, !args.no_open),
+        Commands::Reset(args) => reset(&home, args),
     }
 }
 
@@ -555,6 +585,76 @@ fn default_role(domain: &str) -> String {
         .unwrap_or_else(|_| format!("admin@{domain}"))
 }
 
+fn reset(home: &Paths, args: ResetArgs) -> Result<()> {
+    let store = Store::new(home.clone());
+    if !store.config_path().exists() {
+        bail!("not initialized: nothing to reset");
+    }
+    let password = read_password(args.password_stdin)?;
+    if !store.verify_admin(&password) {
+        bail!("admin password rejected");
+    }
+
+    let dirs = [
+        home.config_dir().to_path_buf(),
+        home.data_dir().to_path_buf(),
+        home.state_dir().to_path_buf(),
+        home.cache_dir().to_path_buf(),
+        home.runtime_dir().to_path_buf(),
+    ];
+
+    if !args.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("refusing to reset without --yes in non-interactive mode");
+        }
+        println!("This will stop maild and delete all local Telex data:");
+        for dir in &dirs {
+            println!("  {}", dir.display());
+        }
+        println!("Harness hooks and skills (~/.claude, ~/.codex, ~/.gemini, ~/.dsh) are kept.");
+        print!("Type 'reset' to confirm: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if line.trim() != "reset" {
+            bail!("reset cancelled");
+        }
+    }
+
+    let socket = home.socket_path();
+    if socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        let client = Client::new(home.clone());
+        let _ = client.call("admin.shutdown", None, json!({"password": password}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while socket.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    let mut removed = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+            removed.push(dir.display().to_string());
+        }
+    }
+
+    if args.json {
+        println!("{}", json!({"reset": true, "removed": removed}));
+    } else {
+        println!("reset complete");
+        for path in &removed {
+            println!("  removed {path}");
+        }
+        println!("run `tlx setup` to initialize a fresh mailbox");
+    }
+    Ok(())
+}
+
 fn setup(home: &Paths, args: SetupArgs) -> Result<()> {
     let store = Store::new(home.clone());
     if store.config_path().exists() {
@@ -601,7 +701,7 @@ fn setup(home: &Paths, args: SetupArgs) -> Result<()> {
     let role_address = Address::parse(&role_input, &domain)?;
 
     store.init(&password, &domain)?;
-    let role = store.add_role(&role_address, None)?;
+    let role = store.add_role_with_kind(&role_address, None, crate::store::RoleKind::Human)?;
 
     if args.json {
         println!(
@@ -612,19 +712,18 @@ fn setup(home: &Paths, args: SetupArgs) -> Result<()> {
                 "data": home.data_dir().display().to_string(),
                 "domain": domain,
                 "role": role.address,
+                "kind": role.kind,
             })
         );
     } else {
         println!("initialized: {}", home.data_dir().display());
         println!("domain: {domain}");
-        println!("role: {}", role.address);
+        println!("role: {} (human)", role.address);
         println!("next:");
         println!("  tlx connect claude");
         println!("  tlx role add worker@local --password-stdin");
-        println!(
-            "  在 harness 会话里运行 tlx login {}，再在终端运行 tlx approve <配对码>",
-            role.address
-        );
+        println!("  在 harness 会话里运行 tlx login worker@local，再审批绑定");
+        println!("  tlx ui");
     }
     Ok(())
 }
@@ -671,10 +770,11 @@ fn role(home: &Paths, cmd: RoleCmd) -> Result<()> {
     match cmd.command {
         RoleSub::Add(args) => {
             let password = read_password(args.password_stdin)?;
+            let kind = if args.human { "human" } else { "agent" };
             let value = rpc_admin(
                 home,
                 "role.add",
-                json!({"address": args.address, "display": args.display}),
+                json!({"address": args.address, "display": args.display, "kind": kind}),
                 &password,
             )?;
             println!("{}", serde_json::to_string_pretty(&value)?);
@@ -696,16 +796,21 @@ fn role(home: &Paths, cmd: RoleCmd) -> Result<()> {
                 for role in value["roles"].as_array().cloned().unwrap_or_default() {
                     let address = role["address"].as_str().unwrap_or("");
                     let display = role["display"].as_str().unwrap_or("");
+                    let is_human = role["kind"].as_str() == Some("human");
                     let archived = if role["deleted_at"].is_string() {
                         "\t[archived]"
                     } else {
                         ""
                     };
-                    match role["session_id"].as_str() {
-                        Some(session) => {
-                            println!("{address}\t{display}\t{session}{archived}")
+                    if is_human {
+                        println!("{address}\t{display}\t[human]{archived}");
+                    } else {
+                        match role["session_id"].as_str() {
+                            Some(session) => {
+                                println!("{address}\t{display}\t{session}{archived}")
+                            }
+                            None => println!("{address}\t{display}{archived}"),
                         }
-                        None => println!("{address}\t{display}{archived}"),
                     }
                 }
             }

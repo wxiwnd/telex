@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telex</title>
+  <meta name="description" content="Telex 本机多 harness 邮箱中控台与角色邮箱。">
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <a class="skip" href="#main">跳到主内容</a>
+
+  <!-- Admin unlock screen -->
+  <section class="auth-shell" id="auth-screen">
+    <div class="auth-box">
+      <div class="auth-box__brand">
+        <span class="wordmark">Telex</span>
+        <span class="mono muted" id="auth-version"></span>
+      </div>
+      <h1 class="pane__title">输入管理密码解锁</h1>
+      <form class="form-grid" id="login-form" novalidate>
+        <div class="field">
+          <label class="field__label" for="login-password">管理密码</label>
+          <input class="input" id="login-password" name="password" type="password" autocomplete="current-password" required aria-required="true">
+          <p class="field__help" id="login-help" aria-live="polite"></p>
+        </div>
+        <div class="form-actions">
+          <span class="mono muted">127.0.0.1</span>
+          <button class="btn btn--primary" type="submit" id="login-submit">解锁</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main authenticated app -->
+  <div id="app-shell" hidden>
+    <header class="topbar">
+      <div class="container topbar__inner">
+        <div class="brand">
+          <a class="wordmark" href="#view=tower" aria-label="Telex 首页">Telex</a>
+          <span class="mono muted" id="brand-domain">@local</span>
+        </div>
+
+        <nav class="nav" role="tablist" aria-label="主视图">
+          <button class="nav__tab" type="button" role="tab" id="tab-tower" aria-controls="panel-tower" aria-selected="true" data-view="tower">
+            总控台
+          </button>
+          <button class="nav__tab" type="button" role="tab" id="tab-mail" aria-controls="panel-mail" aria-selected="false" data-view="mail">
+            邮箱 <span class="mono muted" id="nav-unread">0</span>
+          </button>
+          <button class="nav__tab" type="button" role="tab" id="tab-roles" aria-controls="panel-roles" aria-selected="false" data-view="roles">
+            角色 <span class="mono muted" id="nav-roles">0</span>
+          </button>
+          <button class="nav__tab" type="button" role="tab" id="tab-diagnostics" aria-controls="panel-diagnostics" aria-selected="false" data-view="diagnostics">
+            诊断 <span class="mono muted" id="nav-issues"></span>
+          </button>
+        </nav>
+
+        <div class="topbar__actions">
+          <button class="btn btn--quiet btn--sm" type="button" id="refresh-btn">刷新</button>
+          <button class="btn btn--quiet btn--sm" type="button" id="logout-btn">锁定</button>
+          <button class="btn btn--primary" type="button" id="open-compose">写信</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="container workspace">
+      <div class="status-bar" id="global-error" role="alert" hidden>
+        <span id="global-error-text"></span>
+        <button class="btn btn--quiet btn--sm" type="button" id="dismiss-error">关闭</button>
+      </div>
+
+      <!-- View 1: Control Tower -->
+      <div id="panel-tower" role="tabpanel" aria-labelledby="tab-tower">
+        <section class="pending-strip" id="pending-strip" aria-label="待批登录" hidden>
+          <div class="pending-strip__head">
+            <h2>待批会话绑定</h2>
+            <span class="mono" id="pending-count">0</span>
+          </div>
+          <ul class="pending-list" id="pending-list"></ul>
+        </section>
+
+        <div class="tower-grid">
+          <div class="stack">
+            <section class="pane" aria-labelledby="h-threads">
+              <div class="pane__head">
+                <h1 class="pane__title" id="h-threads">活跃线程</h1>
+                <div class="pane__tools">
+                  <span class="mono tone-accent" id="tower-filter-label" hidden></span>
+                  <button class="btn btn--quiet btn--sm" type="button" id="clear-tower-filter" hidden>清除筛选</button>
+                </div>
+              </div>
+              <div class="seg" role="group" aria-label="线程状态" id="bucket-filters">
+                <button class="seg__btn" type="button" aria-pressed="true" data-bucket="all">全部活跃</button>
+                <button class="seg__btn" type="button" aria-pressed="false" data-bucket="attention">需介入</button>
+                <button class="seg__btn" type="button" aria-pressed="false" data-bucket="waiting">待接手</button>
+                <button class="seg__btn" type="button" aria-pressed="false" data-bucket="claimed">处理中</button>
+                <button class="seg__btn" type="button" aria-pressed="false" data-bucket="closed">已闭环</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table" aria-label="活跃线程表">
+                  <thead>
+                    <tr>
+                      <th scope="col">主题</th>
+                      <th scope="col">球权</th>
+                      <th scope="col">状态</th>
+                      <th scope="col">更新</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tower-threads-body"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="pane" aria-labelledby="h-flows">
+              <div class="pane__head">
+                <h2 class="pane__title" id="h-flows">未闭环流向</h2>
+                <span class="mono muted" id="flows-count"></span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table" aria-label="角色间未闭环流向表">
+                  <thead>
+                    <tr>
+                      <th scope="col">发起方</th>
+                      <th scope="col">球权方</th>
+                      <th scope="col">最新意图</th>
+                      <th scope="col">未闭环</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tower-flows-body"></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+
+          <aside class="stack" aria-label="角色状态与近期动态">
+            <section class="pane" aria-labelledby="h-roster">
+              <div class="pane__head">
+                <h2 class="pane__title" id="h-roster">角色</h2>
+                <span class="mono muted" id="roster-summary"></span>
+              </div>
+              <ul class="roster" id="tower-roster"></ul>
+            </section>
+
+            <section class="pane" aria-labelledby="h-activity">
+              <div class="pane__head">
+                <h2 class="pane__title" id="h-activity">近期动态</h2>
+              </div>
+              <ol class="feed" id="tower-feed"></ol>
+            </section>
+          </aside>
+        </div>
+      </div>
+
+      <!-- View 2: Outlook / Gmail style Role Mail -->
+      <section id="panel-mail" role="tabpanel" aria-labelledby="tab-mail" hidden>
+        <div class="mail-shell">
+          <aside class="mail-rail" aria-label="角色与邮件夹">
+            <div class="mail-role-picker">
+              <label class="field__label" for="mail-role-select">角色邮箱</label>
+              <select class="select" id="mail-role-select"></select>
+            </div>
+            <button class="btn" type="button" id="mail-new-btn">写新邮件</button>
+            <ul class="folder-list" id="mail-folders" aria-label="邮件夹"></ul>
+            <ul class="mail-role-quick" id="mail-role-quick" aria-label="快速切换角色"></ul>
+          </aside>
+
+          <div class="mail-list-col" aria-label="邮件列表">
+            <div class="mail-list-bar">
+              <input class="input" type="search" id="mail-search" placeholder="搜索主题或地址" aria-label="搜索邮件">
+              <select class="select" id="mail-intent" aria-label="按意图筛选">
+                <option value="all">全部</option>
+                <option value="handoff">handoff</option>
+                <option value="question">question</option>
+                <option value="review-request">review-request</option>
+                <option value="alert">alert</option>
+                <option value="status">status</option>
+                <option value="note">note</option>
+                <option value="answer">answer</option>
+              </select>
+            </div>
+            <ul class="mail-list" id="mail-list"></ul>
+          </div>
+
+          <div class="mail-detail-col" aria-label="阅读与写信">
+            <div id="mail-reading-pane">
+              <div class="mail-reading-head">
+                <div>
+                  <h1 class="pane__title" id="mail-reading-title">选择邮件</h1>
+                  <div class="row-sub" id="mail-reading-meta"></div>
+                </div>
+                <div class="mail-reading-toolbar">
+                  <label class="mail-check" id="mail-mark-seen-wrap">
+                    <input type="checkbox" id="mail-mark-seen">
+                    <span>标为已读 (--mark-seen)</span>
+                  </label>
+                  <button class="btn btn--quiet btn--sm" type="button" id="mail-ack-btn" hidden>回执 Ack</button>
+                </div>
+              </div>
+
+              <div class="mail-reading-body" id="mail-reading-messages"></div>
+
+              <div class="mail-inline-reply" id="mail-reply-wrap" hidden>
+                <form class="form-grid" id="mail-reply-form" novalidate>
+                  <div class="form-row">
+                    <div class="field">
+                      <label class="field__label" for="reply-from">发件角色</label>
+                      <select class="select" id="reply-from" name="from"></select>
+                    </div>
+                    <div class="field">
+                      <label class="field__label" for="reply-intent">意图</label>
+                      <select class="select" id="reply-intent" name="intent">
+                        <option value="answer">answer</option>
+                        <option value="handoff">handoff</option>
+                        <option value="ack">ack</option>
+                        <option value="note">note</option>
+                        <option value="question">question</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="reply-body">回复正文</label>
+                    <textarea class="textarea" id="reply-body" name="body" required aria-required="true"></textarea>
+                    <p class="field__help" id="reply-help" aria-live="polite"></p>
+                  </div>
+                  <div class="form-actions">
+                    <span class="mono muted" id="reply-targets"></span>
+                    <div class="pane__tools">
+                      <button class="btn btn--quiet btn--sm" type="button" id="reply-all-toggle" aria-pressed="false">回复全部</button>
+                      <button class="btn btn--primary" type="submit" id="reply-submit">发送回复</button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <div class="mail-compose-pane" id="mail-compose-pane" hidden>
+              <div class="mail-compose-head">
+                <h1 class="pane__title">新邮件</h1>
+                <button class="btn btn--quiet btn--sm" type="button" id="compose-cancel">返回阅读</button>
+              </div>
+              <form class="form-grid" id="compose-form" novalidate>
+                <div class="compose-headers">
+                  <div class="compose-line">
+                    <label class="compose-line__label" for="compose-from">发件人</label>
+                    <div class="compose-line__row">
+                      <select class="select" id="compose-from" name="from" required aria-required="true"></select>
+                    </div>
+                  </div>
+                  <div class="compose-line">
+                    <span class="compose-line__label">收件人</span>
+                    <div class="compose-recipients" id="compose-to-picker" role="group" aria-label="选择收件角色"></div>
+                  </div>
+                  <div class="compose-line">
+                    <label class="compose-line__label" for="compose-cc">抄送 Cc</label>
+                    <div class="compose-line__row">
+                      <input class="input" id="compose-cc" name="cc" type="text" placeholder="可选，逗号分隔">
+                    </div>
+                  </div>
+                  <div class="compose-line">
+                    <label class="compose-line__label" for="compose-bcc">密送 Bcc</label>
+                    <div class="compose-line__row">
+                      <input class="input" id="compose-bcc" name="bcc" type="text" placeholder="可选，逗号分隔">
+                    </div>
+                  </div>
+                  <div class="compose-line">
+                    <label class="compose-line__label" for="compose-intent">意图</label>
+                    <div class="compose-line__row">
+                      <select class="select" id="compose-intent" name="intent">
+                        <option value="handoff">handoff</option>
+                        <option value="question">question</option>
+                        <option value="review-request">review-request</option>
+                        <option value="alert">alert</option>
+                        <option value="status">status</option>
+                        <option value="note">note</option>
+                      </select>
+                      <span class="mono muted" id="compose-derived">reply_expected = true</span>
+                    </div>
+                  </div>
+                  <div class="compose-line">
+                    <label class="compose-line__label" for="compose-subject">主题</label>
+                    <div class="compose-line__row">
+                      <input class="input" id="compose-subject" name="subject" type="text" required aria-required="true">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field__label" for="compose-body">正文</label>
+                  <textarea class="textarea" id="compose-body" name="body" rows="7" required aria-required="true"></textarea>
+                </div>
+
+                <details class="msg-entry__details">
+                  <summary>结构化 payload JSON (可选)</summary>
+                  <div class="field">
+                    <label class="visually-hidden" for="compose-payload">payload JSON</label>
+                    <textarea class="textarea mono" id="compose-payload" name="payload" placeholder='{"branch": "main"}'></textarea>
+                  </div>
+                </details>
+
+                <p class="field__help" id="compose-help" aria-live="polite"></p>
+                <div class="form-actions">
+                  <label class="mail-check">
+                    <input type="checkbox" id="compose-markdown" checked>
+                    <span>Markdown 正文</span>
+                  </label>
+                  <button class="btn btn--primary" type="submit" id="compose-submit">发送</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Roles -->
+      <section id="panel-roles" class="pane" role="tabpanel" aria-labelledby="tab-roles" hidden>
+        <div class="pane__head">
+          <h1 class="pane__title">角色与会话绑定</h1>
+          <label class="mail-check">
+            <input type="checkbox" id="roles-show-archived">
+            <span>包含已归档</span>
+          </label>
+        </div>
+
+        <form class="inline-form" id="role-add-form" novalidate>
+          <div class="field">
+            <label class="field__label" for="new-role-addr">新角色地址</label>
+            <input class="input" id="new-role-addr" type="text" placeholder="worker@local" required aria-required="true">
+          </div>
+          <div class="field">
+            <label class="field__label" for="new-role-display">显示名 (可选)</label>
+            <input class="input" id="new-role-display" type="text" placeholder="Worker">
+          </div>
+          <label class="mail-check">
+            <input type="checkbox" id="new-role-human">
+            <span>人类邮箱</span>
+          </label>
+          <button class="btn" type="submit">创建角色</button>
+          <span class="field__help" id="role-add-help" aria-live="polite"></span>
+        </form>
+
+        <div class="table-wrap">
+          <table class="data-table" aria-label="角色列表">
+            <thead>
+              <tr>
+                <th scope="col">角色</th>
+                <th scope="col">绑定会话</th>
+                <th scope="col">状态</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="roles-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- View 4: Diagnostics -->
+      <section id="panel-diagnostics" class="pane" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+        <div class="pane__head">
+          <h1 class="pane__title">诊断与索引</h1>
+          <button class="btn btn--sm" type="button" id="rebuild-index-btn">重建 SQLite 索引</button>
+        </div>
+        <p class="field__help" id="diag-help" aria-live="polite"></p>
+        <div class="table-wrap">
+          <table class="data-table" aria-label="体检问题列表">
+            <thead>
+              <tr>
+                <th scope="col">代码</th>
+                <th scope="col">说明</th>
+                <th scope="col">路径</th>
+              </tr>
+            </thead>
+            <tbody id="doctor-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

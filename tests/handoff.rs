@@ -15,16 +15,29 @@ fn login_finds_the_session_id_written_by_the_hook() {
 
     let setup = env.run(
         &root,
-        &[
-            "setup",
-            "--password-stdin",
-            "--role",
-            "lead@local",
-            "--json",
-        ],
+        &["setup", "--password-stdin", "--role", "me@local", "--json"],
         Some(PASSWORD),
     );
     assert!(setup.status.success(), "setup: {}", stderr(&setup));
+
+    // The setup-created role is a human mailbox and cannot be bound to an agent session.
+    let human_login = env.run(&root, &["login", "me@local"], None);
+    assert!(
+        !human_login.status.success(),
+        "human role login should fail: {}",
+        stdout(&human_login)
+    );
+
+    let add_agent = env.run(
+        &root,
+        &["role", "add", "lead@local", "--password-stdin"],
+        Some(PASSWORD),
+    );
+    assert!(
+        add_agent.status.success(),
+        "role add: {}",
+        stderr(&add_agent)
+    );
 
     // The hook knows the harness session id and records it for descendant
     // commands. No TELEX_SESSION_ID is provided.

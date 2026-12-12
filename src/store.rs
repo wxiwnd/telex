@@ -42,9 +42,28 @@ impl Default for Config {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleKind {
+    #[default]
+    Agent,
+    Human,
+}
+
+impl RoleKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoleKind::Agent => "agent",
+            RoleKind::Human => "human",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Role {
     pub address: String,
+    #[serde(default)]
+    pub kind: RoleKind,
     #[serde(default)]
     pub display: Option<String>,
     #[serde(default)]
@@ -123,6 +142,80 @@ pub struct ReadMessage {
     pub acked: bool,
     pub path: String,
     pub folder: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadMessage {
+    pub envelope: Envelope,
+    pub body: String,
+    pub seen: bool,
+    pub acked: bool,
+    pub expired: bool,
+    pub folder: String,
+    pub recipients: Vec<RecipientStatus>,
+    pub claimed_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleOverview {
+    pub address: String,
+    pub kind: String,
+    pub display: Option<String>,
+    pub session_id: Option<String>,
+    pub harness: Option<String>,
+    pub bound_at: Option<String>,
+    pub unread_count: usize,
+    pub claim_count: usize,
+    pub sent_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowEdge {
+    pub from: String,
+    pub to: String,
+    pub open_count: usize,
+    pub blocked_count: usize,
+    pub latest_intent: String,
+    pub latest_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadOverview {
+    pub thread_id: String,
+    pub subject: String,
+    pub from: String,
+    pub ball_in_court: String,
+    pub participants: Vec<String>,
+    pub intent: String,
+    pub reply_expected: bool,
+    pub bucket: String,
+    pub blocked: bool,
+    pub status_label: String,
+    pub message_count: usize,
+    pub latest_message_id: String,
+    pub latest_at: String,
+    pub claimed_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivityEvent {
+    pub at: String,
+    pub kind: String,
+    pub actor: String,
+    pub summary: String,
+    pub thread_id: Option<String>,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Overview {
+    pub domain: String,
+    pub roles: Vec<RoleOverview>,
+    pub pending: Vec<Pending>,
+    pub flows: Vec<FlowEdge>,
+    pub threads: Vec<ThreadOverview>,
+    pub activity: Vec<ActivityEvent>,
+    pub doctor_issues: usize,
 }
 
 #[derive(Debug, Default)]
@@ -305,6 +398,15 @@ impl Store {
     }
 
     pub fn add_role(&self, address: &Address, display: Option<String>) -> Result<Role> {
+        self.add_role_with_kind(address, display, RoleKind::Agent)
+    }
+
+    pub fn add_role_with_kind(
+        &self,
+        address: &Address,
+        display: Option<String>,
+        kind: RoleKind,
+    ) -> Result<Role> {
         if let Some(role) = self.get_role_any(address.as_str())? {
             if role.deleted_at.is_some() {
                 bail!("role is archived; use tlx role restore {address}");
@@ -313,6 +415,7 @@ impl Store {
         }
         let role = Role {
             address: address.to_string(),
+            kind,
             display,
             session_id: None,
             harness: None,
@@ -413,8 +516,11 @@ impl Store {
     }
 
     pub fn create_pending(&self, role: &str, session_id: &str, harness: &str) -> Result<Pending> {
-        if self.get_role(role)?.is_none() {
+        let Some(existing) = self.get_role(role)? else {
             bail!("role not found: {role}");
+        };
+        if existing.kind == RoleKind::Human {
+            bail!("human role cannot be bound to an agent session: {role}");
         }
         let code = loop {
             let code = format!("{:06}", rand::random::<u32>() % 1_000_000);
@@ -436,6 +542,7 @@ impl Store {
     }
 
     pub fn take_pending(&self, code: &str) -> Result<Pending> {
+        ensure_pending_code(code)?;
         let path = self.pending_dir().join(format!("{code}.json"));
         let pending: Pending =
             read_json(&path).with_context(|| format!("pending code not found: {code}"))?;
@@ -444,6 +551,15 @@ impl Store {
         if expires < Utc::now() {
             bail!("pending code expired");
         }
+        Ok(pending)
+    }
+
+    pub fn reject_pending(&self, code: &str) -> Result<Pending> {
+        ensure_pending_code(code)?;
+        let path = self.pending_dir().join(format!("{code}.json"));
+        let pending: Pending =
+            read_json(&path).with_context(|| format!("pending code not found: {code}"))?;
+        fs::remove_file(&path).ok();
         Ok(pending)
     }
 
@@ -652,6 +768,9 @@ impl Store {
         let mut role = self
             .get_role(role_addr)?
             .ok_or_else(|| anyhow!("role not found: {role_addr}"))?;
+        if role.kind == RoleKind::Human {
+            bail!("human role cannot be bound to an agent session: {role_addr}");
+        }
         if let Some(existing) = self.auth_for_session(session_id)? {
             if existing.role != role_addr {
                 self.revoke_session(session_id)?;
@@ -1237,6 +1356,374 @@ impl Store {
         Ok(())
     }
 
+    pub fn claim_owners(&self, message_id: &str) -> Vec<String> {
+        let dir = self.paths.claims_dir().join(message_id);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn claim_count_for(&self, role: &str) -> usize {
+        let claims = self.paths.claims_dir();
+        let Ok(entries) = fs::read_dir(claims) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.path().join(role).is_dir())
+            .count()
+    }
+
+    pub fn read_thread(
+        &self,
+        role: &str,
+        thread_or_message: &str,
+        mark_seen: bool,
+    ) -> Result<Vec<ThreadMessage>> {
+        let entries = self.thread(role, thread_or_message)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let msg = self.read_message(role, &entry.message_id, mark_seen)?;
+            let is_sender = msg.envelope.from.address.as_str() == role;
+            let recipients = if is_sender || msg.folder == "sent" {
+                self.recipient_statuses(&msg.envelope)
+            } else {
+                self.visible_recipient_statuses(&msg.envelope, role)
+            };
+            let claimed_by = self.claim_owners(&entry.message_id);
+            out.push(ThreadMessage {
+                envelope: msg.envelope,
+                body: msg.body,
+                seen: msg.seen,
+                acked: msg.acked,
+                expired: entry.expired,
+                folder: msg.folder,
+                recipients,
+                claimed_by,
+            });
+        }
+        Ok(out)
+    }
+
+    fn visible_recipient_statuses(
+        &self,
+        envelope: &Envelope,
+        viewer: &str,
+    ) -> Vec<RecipientStatus> {
+        let message_id = envelope.message_id.to_string();
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let bcc_self = envelope.bcc.iter().filter(|addr| addr.as_str() == viewer);
+        for address in envelope.to.iter().chain(envelope.cc.iter()).chain(bcc_self) {
+            let address = address.to_string();
+            if !seen.insert(address.clone()) {
+                continue;
+            }
+            out.push(RecipientStatus {
+                delivered: self.message_path(&address, "new", &message_id).exists(),
+                seen_at: self.marker_time(&message_id, "seen", &address),
+                acked_at: self.marker_time(&message_id, "ack", &address),
+                address,
+            });
+        }
+        out
+    }
+
+    pub fn overview(&self) -> Result<Overview> {
+        let config = self.config();
+        let active_roles = self.list_roles()?;
+        let pending = self.list_pending()?;
+
+        let mut online_by_role: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut kind_by_role: std::collections::HashMap<String, RoleKind> =
+            std::collections::HashMap::new();
+        let mut role_overviews = Vec::with_capacity(active_roles.len());
+        // Unique messages across all mailboxes; prefer "sent" copy so recipients & bcc are complete.
+        let mut unique_msgs: std::collections::BTreeMap<String, (MailEntry, bool)> =
+            std::collections::BTreeMap::new();
+
+        for role in &active_roles {
+            online_by_role.insert(role.address.clone(), role.session_id.is_some());
+            kind_by_role.insert(role.address.clone(), role.kind);
+            let inbox = self.list(&role.address, "new").unwrap_or_default();
+            let sent = self.list(&role.address, "sent").unwrap_or_default();
+            let unread_count = inbox.iter().filter(|m| m.unread).count();
+            let sent_count = sent.len();
+            let claim_count = self.claim_count_for(&role.address);
+
+            role_overviews.push(RoleOverview {
+                address: role.address.clone(),
+                kind: role.kind.as_str().to_string(),
+                display: role.display.clone(),
+                session_id: role.session_id.clone(),
+                harness: role.harness.clone(),
+                bound_at: role.bound_at.clone(),
+                unread_count,
+                claim_count,
+                sent_count,
+            });
+
+            for entry in sent {
+                unique_msgs.insert(entry.message_id.clone(), (entry, true));
+            }
+            for entry in inbox {
+                unique_msgs
+                    .entry(entry.message_id.clone())
+                    .or_insert((entry, false));
+            }
+        }
+
+        // Group non-expired messages by thread_id.
+        let mut by_thread: std::collections::BTreeMap<String, Vec<MailEntry>> =
+            std::collections::BTreeMap::new();
+        let mut activity: Vec<ActivityEvent> = Vec::new();
+
+        for p in &pending {
+            activity.push(ActivityEvent {
+                at: p.created_at.clone(),
+                kind: "login".to_string(),
+                actor: p.role.clone(),
+                summary: format!(
+                    "{} 会话 {} 申请绑定（配对码 {}）",
+                    p.harness, p.session_id, p.code
+                ),
+                thread_id: None,
+                role: Some(p.role.clone()),
+            });
+        }
+
+        for (mut entry, is_sent) in unique_msgs.into_values() {
+            if !is_sent && entry.recipients.is_empty() {
+                if let Ok(msg) = self.read_message(&entry.from, &entry.message_id, false) {
+                    entry.recipients = self.recipient_statuses(&msg.envelope);
+                } else {
+                    for addr in entry.to.iter().chain(entry.cc.iter()) {
+                        entry.recipients.push(RecipientStatus {
+                            delivered: self.message_path(addr, "new", &entry.message_id).exists(),
+                            seen_at: self.marker_time(&entry.message_id, "seen", addr),
+                            acked_at: self.marker_time(&entry.message_id, "ack", addr),
+                            address: addr.clone(),
+                        });
+                    }
+                }
+            }
+
+            if !entry.expired {
+                let to_summary = if entry.to.is_empty() {
+                    String::new()
+                } else {
+                    format!("发给 {}：", entry.to.join(", "))
+                };
+                activity.push(ActivityEvent {
+                    at: entry.created_at.clone(),
+                    kind: entry.intent.clone(),
+                    actor: entry.from.clone(),
+                    summary: format!("{to_summary}{}", entry.subject),
+                    thread_id: Some(entry.thread_id.clone()),
+                    role: entry
+                        .to
+                        .first()
+                        .cloned()
+                        .or_else(|| Some(entry.from.clone())),
+                });
+
+                for rcpt in &entry.recipients {
+                    if let Some(acked_at) = &rcpt.acked_at {
+                        activity.push(ActivityEvent {
+                            at: acked_at.clone(),
+                            kind: "ack".to_string(),
+                            actor: rcpt.address.clone(),
+                            summary: format!("回执「{}」", entry.subject),
+                            thread_id: Some(entry.thread_id.clone()),
+                            role: Some(rcpt.address.clone()),
+                        });
+                    } else if let Some(seen_at) = &rcpt.seen_at {
+                        activity.push(ActivityEvent {
+                            at: seen_at.clone(),
+                            kind: "seen".to_string(),
+                            actor: rcpt.address.clone(),
+                            summary: format!("已读「{}」", entry.subject),
+                            thread_id: Some(entry.thread_id.clone()),
+                            role: Some(rcpt.address.clone()),
+                        });
+                    }
+                }
+
+                by_thread
+                    .entry(entry.thread_id.clone())
+                    .or_default()
+                    .push(entry);
+            }
+        }
+
+        let mut threads: Vec<ThreadOverview> = Vec::with_capacity(by_thread.len());
+        let mut flow_map: std::collections::BTreeMap<(String, String), FlowEdge> =
+            std::collections::BTreeMap::new();
+
+        for (thread_id, mut msgs) in by_thread {
+            msgs.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.message_id.cmp(&b.message_id))
+            });
+            let Some(latest) = msgs.last() else {
+                continue;
+            };
+            let mut participants = Vec::new();
+            let mut pset = std::collections::HashSet::new();
+            for m in &msgs {
+                for addr in std::iter::once(&m.from)
+                    .chain(m.to.iter())
+                    .chain(m.cc.iter())
+                {
+                    if pset.insert(addr.clone()) {
+                        participants.push(addr.clone());
+                    }
+                }
+            }
+
+            let claimed_by = self.claim_owners(&latest.message_id);
+            let reply_expected = matches!(
+                latest.intent.as_str(),
+                "question" | "review-request" | "handoff"
+            );
+
+            // Pick primary recipient as ball_in_court (first unacked `to`, else first `to`, else `from`).
+            let ball_in_court = latest
+                .to
+                .iter()
+                .find(|addr| {
+                    latest
+                        .recipients
+                        .iter()
+                        .find(|r| &r.address == *addr)
+                        .is_none_or(|r| r.acked_at.is_none())
+                })
+                .or_else(|| latest.to.first())
+                .cloned()
+                .unwrap_or_else(|| latest.from.clone());
+
+            let primary_rcpt = latest
+                .recipients
+                .iter()
+                .find(|r| r.address == ball_in_court);
+            let primary_seen = primary_rcpt.is_some_and(|r| r.seen_at.is_some());
+            let primary_acked = primary_rcpt.is_some_and(|r| r.acked_at.is_some());
+            let target_is_human = kind_by_role.get(&ball_in_court) == Some(&RoleKind::Human);
+            let target_online = online_by_role.get(&ball_in_court).copied().unwrap_or(false);
+
+            let (bucket, blocked, status_label) =
+                if primary_acked || (!reply_expected && (primary_seen || latest.to.is_empty())) {
+                    ("closed", false, "已闭环")
+                } else if !claimed_by.is_empty() {
+                    ("claimed", false, "已认领处理中")
+                } else if target_is_human {
+                    (
+                        "attention",
+                        false,
+                        if primary_seen {
+                            "待你处理"
+                        } else {
+                            "未读待你处理"
+                        },
+                    )
+                } else if !target_online {
+                    ("attention", true, "目标角色离线")
+                } else if matches!(latest.intent.as_str(), "question" | "alert") {
+                    (
+                        "attention",
+                        false,
+                        if primary_seen {
+                            "已读待回复"
+                        } else {
+                            "未读待回复"
+                        },
+                    )
+                } else if primary_seen {
+                    ("waiting", false, "已读未回执")
+                } else {
+                    ("waiting", false, "未读待接手")
+                };
+
+            if bucket != "closed" && latest.from != ball_in_court {
+                let key = (latest.from.clone(), ball_in_court.clone());
+                let edge = flow_map.entry(key).or_insert_with(|| FlowEdge {
+                    from: latest.from.clone(),
+                    to: ball_in_court.clone(),
+                    open_count: 0,
+                    blocked_count: 0,
+                    latest_intent: latest.intent.clone(),
+                    latest_at: latest.created_at.clone(),
+                });
+                edge.open_count += 1;
+                if blocked {
+                    edge.blocked_count += 1;
+                }
+                if latest.created_at >= edge.latest_at {
+                    edge.latest_at = latest.created_at.clone();
+                    edge.latest_intent = latest.intent.clone();
+                }
+            }
+
+            threads.push(ThreadOverview {
+                thread_id,
+                subject: latest.subject.clone(),
+                from: latest.from.clone(),
+                ball_in_court,
+                participants,
+                intent: latest.intent.clone(),
+                reply_expected,
+                bucket: bucket.to_string(),
+                blocked,
+                status_label: status_label.to_string(),
+                message_count: msgs.len(),
+                latest_message_id: latest.message_id.clone(),
+                latest_at: latest.created_at.clone(),
+                claimed_by,
+            });
+        }
+
+        threads.sort_by(|a, b| {
+            b.blocked
+                .cmp(&a.blocked)
+                .then_with(|| b.latest_at.cmp(&a.latest_at))
+        });
+
+        let mut flows: Vec<FlowEdge> = flow_map.into_values().collect();
+        flows.sort_by(|a, b| {
+            b.blocked_count
+                .cmp(&a.blocked_count)
+                .then_with(|| b.open_count.cmp(&a.open_count))
+                .then_with(|| b.latest_at.cmp(&a.latest_at))
+        });
+
+        activity.sort_by(|a, b| b.at.cmp(&a.at));
+        activity.truncate(30);
+
+        let doctor_issues = self.doctor().map(|v| v.len()).unwrap_or(0);
+
+        Ok(Overview {
+            domain: config.domain,
+            roles: role_overviews,
+            pending,
+            flows,
+            threads,
+            activity,
+            doctor_issues,
+        })
+    }
+
     pub fn unread_count(&self, role: &str) -> Result<usize> {
         let entries = self.list(role, "new")?;
         Ok(entries.iter().filter(|entry| entry.unread).count())
@@ -1624,6 +2111,13 @@ impl Store {
 fn ensure_message_id(value: &str) -> Result<()> {
     if value.len() != 26 || !value.chars().all(|c| c.is_ascii_alphanumeric()) {
         bail!("invalid message id");
+    }
+    Ok(())
+}
+
+fn ensure_pending_code(code: &str) -> Result<()> {
+    if code.is_empty() || code.len() > 32 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!("invalid pending code: {code}");
     }
     Ok(())
 }
