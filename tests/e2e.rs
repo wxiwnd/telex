@@ -1612,3 +1612,50 @@ fn setup_initializes_and_does_not_bind_a_session() {
             .any(|role| role == "lead@local")
     );
 }
+
+#[test]
+fn reset_requires_admin_password_and_clears_all_xdg_dirs() {
+    let h = Harness::new();
+    h.add_role("worker@local");
+
+    // Wrong password must fail and preserve all data.
+    let bad = h.run(
+        None,
+        &["reset", "--yes", "--password-stdin"],
+        Some("wrong-password-123"),
+    );
+    assert!(!bad.status.success());
+    assert!(h.home.join("config/telex/config.json").exists());
+
+    // Missing --yes in non-interactive pipe must fail.
+    let no_yes = h.run(None, &["reset", "--password-stdin"], Some(PASSWORD));
+    assert!(!no_yes.status.success());
+    assert!(h.home.join("config/telex/config.json").exists());
+
+    // Valid password + --yes stops maild and wipes all 5 XDG telex dirs.
+    let ok = h.run(
+        None,
+        &["reset", "--yes", "--password-stdin", "--json"],
+        Some(PASSWORD),
+    );
+    assert!(ok.status.success(), "reset: {}", stderr(&ok));
+    let value = json(&ok);
+    assert_eq!(value["reset"], true);
+    assert!(!h.home.join("config/telex").exists());
+    assert!(!h.home.join("data/telex").exists());
+    assert!(!h.home.join("state/telex").exists());
+    assert!(!h.home.join("cache/telex").exists());
+    assert!(!h.home.join("run/telex").exists());
+
+    // Fresh setup succeeds immediately after reset.
+    let fresh = h.run(
+        None,
+        &["setup", "--password-stdin", "--role", "me@local", "--json"],
+        Some(PASSWORD),
+    );
+    assert!(
+        fresh.status.success(),
+        "setup after reset: {}",
+        stderr(&fresh)
+    );
+}

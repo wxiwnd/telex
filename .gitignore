@@ -1,6 +1,9 @@
 node_modules/
 .work/
+.agents/
+.hallmark/
 AGENTS.md
+skills-lock.json
 *.log
 .DS_Store
 target/

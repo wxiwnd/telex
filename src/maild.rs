@@ -209,6 +209,12 @@ fn dispatch(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiEr
         "role.restore" => role_restore(store, request),
         "role.purge" => role_purge(store, request),
         "admin.passwd" => admin_passwd(store, request),
+        "admin.auth" => admin_auth(store, request),
+        "admin.overview" => admin_overview(store, request),
+        "admin.thread" => admin_thread(store, request),
+        "admin.ack" => admin_ack(store, request),
+        "admin.reject" => admin_reject(store, request),
+        "admin.shutdown" => admin_shutdown(store, request),
         "whoami" => whoami(store, request),
         "logout" => logout(store, request),
         "mail.send" => mail_send(store, request),
@@ -359,7 +365,17 @@ fn role_add(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiEr
     if let Some(display) = &display {
         validate_display(display)?;
     }
-    let role = guard(store.add_role(&address, display))?;
+    let kind = match param(&request.params, "kind").and_then(Value::as_str) {
+        None | Some("agent") => crate::store::RoleKind::Agent,
+        Some("human") => crate::store::RoleKind::Human,
+        Some(other) => {
+            return Err(ApiError::new(
+                "validation",
+                format!("unknown role kind: {other}"),
+            ));
+        }
+    };
+    let role = guard(store.add_role_with_kind(&address, display, kind))?;
     Ok(json!({"role": role}))
 }
 
@@ -399,7 +415,7 @@ fn role_list(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiE
             if is_admin {
                 json!(role)
             } else {
-                json!({"address": role.address, "display": role.display})
+                json!({"address": role.address, "kind": role.kind, "display": role.display})
             }
         })
         .collect();
@@ -675,8 +691,11 @@ fn admin_inbox(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, Ap
     let store = lock_store(store);
     require_admin(&store, request)?;
     let role = admin_role(&store, &param_str(&request.params, "role")?)?;
-    let messages = guard(store.list(&role, "new"))?;
-    Ok(json!({"role": role, "messages": messages}))
+    let folder = param(&request.params, "folder")
+        .and_then(Value::as_str)
+        .unwrap_or("new");
+    let messages = guard(store.list(&role, folder))?;
+    Ok(json!({"role": role, "folder": folder, "messages": messages}))
 }
 
 fn admin_read(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
@@ -687,6 +706,53 @@ fn admin_read(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, Api
     let mark_seen = param_bool(&request.params, "mark_seen", false);
     let message = guard(store.read_message(&role, &message_id, mark_seen))?;
     Ok(read_message_json(message))
+}
+
+fn admin_auth(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
+    let store = lock_store(store);
+    require_admin(&store, request)?;
+    Ok(json!({"ok": true, "domain": store.config().domain}))
+}
+
+fn admin_overview(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
+    let store = lock_store(store);
+    require_admin(&store, request)?;
+    let overview = guard(store.overview())?;
+    Ok(json!(overview))
+}
+
+fn admin_thread(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
+    let store = lock_store(store);
+    require_admin(&store, request)?;
+    let role = admin_role(&store, &param_str(&request.params, "role")?)?;
+    let thread_id = param_str(&request.params, "thread_id")?;
+    let mark_seen = param_bool(&request.params, "mark_seen", false);
+    let messages = guard(store.read_thread(&role, &thread_id, mark_seen))?;
+    Ok(json!({"role": role, "thread_id": thread_id, "messages": messages}))
+}
+
+fn admin_ack(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
+    let store = lock_store(store);
+    require_admin(&store, request)?;
+    let role = admin_role(&store, &param_str(&request.params, "role")?)?;
+    let message_id = param_str(&request.params, "message_id")?;
+    guard(store.ack(&role, &message_id))?;
+    Ok(json!({"ok": true}))
+}
+
+fn admin_reject(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
+    let store = lock_store(store);
+    require_admin(&store, request)?;
+    let code = param_str(&request.params, "code")?;
+    let pending = guard(store.reject_pending(&code))?;
+    Ok(json!({"rejected": pending}))
+}
+
+fn admin_shutdown(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
+    let store = lock_store(store);
+    require_admin(&store, request)?;
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    Ok(json!({"ok": true}))
 }
 
 fn doctor(store: &Arc<Mutex<Store>>, request: &Request) -> Result<Value, ApiError> {
